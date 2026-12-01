@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Drives vimb --mcp with the official MCP Python SDK (pip install mcp):
 archives the test site (tests/archive/site, served on 127.0.0.1:9445) and
-checks what each tool gives back.
+checks what each tool gives back. Pages that leave or stop their own loading
+are served by the test itself, on a free port.
 
     python3 tests/archive/mcp-test.py [path/to/vimb]
 
@@ -11,9 +12,12 @@ all is well, else 1."""
 
 import asyncio
 import base64
+import http.server
 import json
 import os
 import sys
+import threading
+import time
 
 from mcp import Client, MCPError, StdioServerParameters
 
@@ -37,6 +41,47 @@ def value(result):
     if result.structured_content is not None:
         return result.structured_content
     return json.loads(result.content[0].text)
+
+
+# Pages that, while an image takes its time, go on to another page (as YouTube
+# does to show itself in the reader's colour scheme) or stop loading.
+SLOW_PAGES = {
+    "/leaves.html": b"<!doctype html><title>leaves</title><img src=slow.png>"
+                    b"<script>setTimeout(() => location.replace('landed.html'), 300)</script>",
+    "/landed.html": b"<!doctype html><title>landed</title><p>here",
+    "/stops.html": b"<!doctype html><title>stops</title><img src=slow.png>"
+                   b"<script>setTimeout(() => window.stop(), 300)</script>",
+}
+
+
+class SlowPages(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        if self.path == "/slow.png":
+            time.sleep(3)
+            body, kind = b"", "image/png"
+        elif self.path in SLOW_PAGES:
+            body, kind = SLOW_PAGES[self.path], "text/html"
+        else:
+            self.send_error(404)
+            return
+        try:
+            self.send_response(200)
+            self.send_header("Content-Type", kind)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+        except (BrokenPipeError, ConnectionResetError):
+            pass                    # the page left before the image came
+
+    def log_message(self, *args):
+        pass
+
+
+def serve_slow_pages():
+    httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), SlowPages)
+    httpd.daemon_threads = True
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    return f"http://127.0.0.1:{httpd.server_address[1]}/"
 
 
 def server(*extra):
@@ -63,6 +108,15 @@ async def full_run():
                                                           "archive": n}))
         tab = page["tab"]
         check("open_page", page.get("status") == 200 and page.get("title"), json.dumps(page))
+
+        slow = serve_slow_pages()
+        left = value(await client.call_tool("load_page", {"tab": tab, "url": slow + "leaves.html"}))
+        check("a page that leaves for another while loading: that one", left.get("title") == "landed"
+              and left.get("url") == slow + "landed.html", json.dumps(left))
+        stopped = value(await client.call_tool("load_page", {"tab": tab, "url": slow + "stops.html"}))
+        check("a page that stops its own loading is there", stopped.get("title") == "stops"
+              and stopped.get("status") == 200, json.dumps(stopped))
+        page = value(await client.call_tool("load_page", {"tab": tab, "url": SITE + "index.html"}))
 
         text = value(await client.call_tool("read_page", {"tab": tab, "limit": 20}))
         check("read_page text window", len(text["text"]) <= 20 and text["length"] > 0,

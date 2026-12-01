@@ -147,8 +147,15 @@ typedef struct {
     guint       timeout_id;
     double      timeout;
     gboolean    started;
+    gboolean    committed;
+    gboolean    cancelled;  /* the load failed by being cancelled */
+    int         followed;   /* loads the page went on to by itself */
     char        *error;
 } LoadWait;
+
+/* The most loads a page may go on to by itself before an operation stops
+ * following it, so one that reloads itself forever can't hold it. */
+#define MAX_FOLLOWED 10
 
 static GHashTable *loads;       /* Client * -> LoadWait * */
 
@@ -221,9 +228,26 @@ static void on_load_changed(WebKitWebView *view, WebKitLoadEvent event, gpointer
 {
     LoadWait *w = data;
     if (event == WEBKIT_LOAD_STARTED) {
-        w->started = TRUE;
+        w->started   = TRUE;
+        w->committed = FALSE;
+        w->cancelled = FALSE;
+        g_clear_pointer(&w->error, g_free);
+    } else if (event == WEBKIT_LOAD_COMMITTED) {
+        w->committed = TRUE;
     } else if (event == WEBKIT_LOAD_FINISHED && w->started) {
-        /* The load-failed signal, if any, came first. */
+        /* The load-failed signal, if any, came first. A load cancelled while
+         * the view goes on loading was left by the page for another, as when
+         * a script replaces the location or YouTube reloads in the reader's
+         * colour scheme: that one is waited for instead. */
+        if (w->cancelled && webkit_web_view_is_loading(view) && w->followed < MAX_FOLLOWED) {
+            w->followed++;
+            return;
+        }
+        /* Cancelled with nothing loading after it was shown: the page stopped
+         * its own loading (window.stop()), and is there. */
+        if (w->cancelled && w->committed && !webkit_web_view_is_loading(view)) {
+            g_clear_pointer(&w->error, g_free);
+        }
         char *error = g_strdup(w->error);
         load_end(w, error == NULL, error);
         g_free(error);
@@ -235,7 +259,8 @@ static gboolean on_load_failed(WebKitWebView *view, WebKitLoadEvent event, const
 {
     LoadWait *w = data;
     g_free(w->error);
-    w->error = g_strdup_printf("%s: %s", uri, error->message);
+    w->error     = g_strdup_printf("%s: %s", uri, error->message);
+    w->cancelled = g_error_matches(error, WEBKIT_NETWORK_ERROR, WEBKIT_NETWORK_ERROR_CANCELLED);
     return FALSE;
 }
 

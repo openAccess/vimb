@@ -150,8 +150,7 @@ def run_vimb(vimb, tmp, name, lua, seconds, isolated=False):
     command = [os.path.abspath(vimb), "--window-size", "1280x900", "--script", script]
     if isolated:
         command = ["unshare", "-rn", "sh", "-c", 'ip link set lo up && exec "$0" "$@"'] + command
-    # stdin from /dev/null: when vimb's stdin is a socket (as a harness may
-    # give it), YouTube's page plays the video but loads no more of itself
+    # stdin from /dev/null: vimb reads nothing from it here
     try:
         run = subprocess.run(command, capture_output=True, text=True, env=env,
                              stdin=subprocess.DEVNULL, timeout=seconds + 120)
@@ -190,16 +189,46 @@ def sabr_counts(url):
     return int(q["rn"][0])
 
 
-def archived_sabr(wacz):
+def archived(wacz):
+    """The archive's index entries, in the order they were captured."""
     with zipfile.ZipFile(wacz) as z:
         index = gzip.decompress(z.read("indexes/index.cdx.gz")).decode()
-    counts = []
+    entries = []
     for line in index.splitlines():
-        entry = json.loads(line.split(" ", 2)[2])
-        rn = sabr_counts(entry["url"]) if entry.get("method") == "POST" else None
-        if rn is not None and entry.get("status") == "200":
-            counts.append(rn)
-    return sorted(counts)
+        _, timestamp, fields = line.split(" ", 2)
+        entries.append(dict(json.loads(fields), timestamp=timestamp))
+    return sorted(entries, key=lambda e: (e["timestamp"], e.get("filename", ""),
+                                          int(e.get("offset", 0))))
+
+
+def by_stream(urls):
+    """The counts of the SABR requests among urls, by stream (a player's cpn),
+    streams in the order they began. A page that reloads itself -- YouTube does,
+    to show itself in a dark colour scheme -- starts a second stream."""
+    streams = {}
+    for url in urls:
+        rn = sabr_counts(url)
+        if rn is not None:
+            streams.setdefault(parse_qs(urlsplit(url).query).get("cpn", ["?"])[0], []).append(rn)
+    return list(streams.values())
+
+
+def archived_sabr(entries):
+    return [sorted(stream) for stream in by_stream(
+        e["url"] for e in entries if e.get("method") == "POST" and e.get("status") == "200")]
+
+
+def counted(stream):
+    return f"rn {stream[0]}..{stream[-1]}" if stream else "none"
+
+
+def loaded_all_of_itself(entries):
+    """Whether YouTube's page went on past its first stage, to its service
+    worker and the rest of the page. Now and then it doesn't, in vimb, and
+    plays the video and nothing more: why is not known."""
+    paths = {urlsplit(e["url"]).path for e in entries
+             if urlsplit(e["url"]).hostname == "www.youtube.com"}
+    return "/sw.js" in paths or "/youtubei/v1/next" in paths
 
 
 def check_video(vimb, tmp, name, video_id, watch, fewest, title, isolated, keep):
@@ -226,11 +255,18 @@ def check_video(vimb, tmp, name, video_id, watch, fewest, title, isolated, keep)
     if not check(f"{name}: saved", wacz.endswith(".wacz") and os.path.exists(wacz), wacz):
         return
     kept(keep, f"youtube-{name}.wacz", wacz)
-    counts = archived_sabr(wacz)
-    n = len(counts)
+    entries = archived(wacz)
+    streams = archived_sabr(entries)
+    if not loaded_all_of_itself(entries):
+        note("YouTube's page stopped after its first stage (no sw.js or /youtubei/v1/next "
+             "archived): it played the video and loaded no more of itself; replay will "
+             "miss the rest of the page")
     if not check(f"{name}: YouTube streams it by SABR",
-                 n >= fewest and counts == list(range(1, n + 1)),
-                 plural(n, "request") + (f", rn {counts[0]}..{counts[-1]}" if counts else "")):
+                 streams and max(map(len, streams)) >= fewest
+                 and all(stream == list(range(1, len(stream) + 1)) for stream in streams),
+                 plural(sum(map(len, streams)), "request") + ", "
+                 + (plural(len(streams), "stream") + " (the page reloaded itself): "
+                    if len(streams) > 1 else "") + ", ".join(map(counted, streams))):
         return
 
     log, states, output = run_vimb(vimb, tmp, f"{name}-replay",
@@ -242,24 +278,36 @@ def check_video(vimb, tmp, name, video_id, watch, fewest, title, isolated, keep)
     asked, others = [], []
     for line in output.splitlines():
         m = ASKED.search(line)
-        if m:
-            rn = sabr_counts(m.group(1))
-            if rn is not None:
-                asked.append((rn, m.group(2) == "from the archive"))
+        if m and sabr_counts(m.group(1)) is not None:
+            asked.append((m.group(1), m.group(2) == "from the archive"))
     for line in output.splitlines():
         if line.endswith(": missing") and "replay: " in line:
             what = line.split("replay: ", 1)[1].rsplit(": ", 1)[0]
             method, _, url_asked = what.partition(" ")
             if sabr_counts(url_asked) is None:
                 others.append(what)
-    answered = [rn for rn, found in asked if found and rn <= n]
+    # Each stream of the replay against the captured stream it's paired with,
+    # in the order they began; a replay that starts more streams than were
+    # captured has the rest answered from the last captured one again.
+    replayed = {}
+    for url, ok in asked:
+        cpn = parse_qs(urlsplit(url).query).get("cpn", ["?"])[0]
+        replayed.setdefault(cpn, []).append((sabr_counts(url), ok))
+    in_order, past_found, past, shown = True, False, [], []
+    for j, stream in enumerate(replayed.values()):
+        n = len(streams[min(j, len(streams) - 1)])
+        answered = [rn for rn, ok in stream if ok and rn <= n]
+        in_order &= answered == list(range(1, len(answered) + 1)) \
+            and all(ok for rn, ok in stream if rn <= n)
+        past += [rn for rn, _ in stream if rn > n]
+        past_found |= any(ok for rn, ok in stream if rn > n)
+        shown.append(" ".join(f"{rn}{'' if ok else '?'}" for rn, ok in stream))
     check(f"{name}: each SABR request answered from the archive, in order",
-          answered == list(range(1, n + 1)) and all(found for rn, found in asked if rn <= n),
-          " ".join(f"{rn}{'' if found else '?'}" for rn, found in asked))
-    past = [rn for rn, _ in asked if rn > n]
+          replayed and in_order, " | ".join(shown) or "none asked")
     if past:
-        check(f"{name}: past the capture, nothing", not any(f for rn, f in asked if rn > n),
-              f"rn {past[0]}..{past[-1]} missing")
+        check(f"{name}: past the capture, nothing", not past_found,
+              f"{plural(len(past), 'request')} past it, "
+              + ("some answered" if past_found else "missing"))
     t, ended, buffered, _ = furthest(states)
     check(f"{name}: it plays back as far as it played live",
           ended if live_ended else t >= live_t - 5,
